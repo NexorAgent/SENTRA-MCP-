@@ -1,0 +1,18 @@
+{
+    servers {
+        protocol {
+            experimental_http3
+        }
+    }
+}
+
+{$DOMAIN} {
+    encode gzip
+    reverse_proxy api:8400
+}
+
+:8443 {
+    tls internal
+    encode gzip
+    reverse_proxy api:8400
+}
