@@ -1,97 +1,51 @@
-"""FastAPI application exposing the Sentra MCP interface."""
+"""FastAPI application wrapping the Sentra MCP SSE server."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, status
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from fastapi import FastAPI
+from mcp.server.fastmcp import FastMCP
 
-from .config import Settings, get_settings
-from .logging import configure_logging
-from .middleware import NDJSONRequestLogger
-from .tools import get_registry
-from .tools.base import ToolExecutionError
+from .config import get_settings
 
-security = HTTPBearer(auto_error=False)
+settings = get_settings()
 
-
-class ToolInfo(BaseModel):
-    name: str
-    description: str
-
-
-class ToolExecutionRequest(BaseModel):
-    name: str
-    payload: Optional[Dict[str, Any]] = None
+mcp_server = FastMCP(
+    name=settings.service_name,
+    instructions=settings.instructions,
+    host=settings.host,
+    port=settings.port,
+    sse_path=settings.sse_path,
+    message_path=settings.message_path,
+    log_level=settings.log_level.upper(),
+    debug=settings.debug,
+)
 
 
-class ToolExecutionResponse(BaseModel):
-    name: str
-    result: Any
+@mcp_server.tool(name="ping", description="Responds with a pong message.")
+async def ping() -> dict[str, str]:
+    return {"message": "pong"}
 
 
-async def verify_bearer_token(
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
-    settings: Settings = Depends(get_settings),
-) -> None:
-    """Authorize the request when a bearer token is configured."""
-    if not settings.auth_token:
-        return
-
-    if not credentials or credentials.credentials != settings.auth_token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing bearer token.",
-        )
+@mcp_server.tool(name="time", description="Returns the current UTC timestamp.")
+async def current_time() -> dict[str, str]:
+    return {"utc": datetime.now(timezone.utc).isoformat()}
 
 
-def create_app() -> FastAPI:
-    settings = get_settings()
-    configure_logging(settings.log_level)
-
-    app = FastAPI(title=settings.app_name, version="0.1.0")
-
-    if settings.allowed_origins != ["*"]:
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=settings.allowed_origins,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
-
-    app.add_middleware(NDJSONRequestLogger, service_name=settings.app_name)
-
-    registry = get_registry()
-
-    @app.get("/health")
-    async def health() -> Dict[str, Any]:
-        return {
-            "status": "ok",
-            "service": settings.app_name,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-
-    @app.get("/tools", response_model=List[ToolInfo], dependencies=[Depends(verify_bearer_token)])
-    async def list_tools() -> List[Dict[str, str]]:
-        return registry.list()
-
-    @app.post(
-        "/tools/execute",
-        response_model=ToolExecutionResponse,
-        dependencies=[Depends(verify_bearer_token)],
-    )
-    async def execute_tool(payload: ToolExecutionRequest) -> ToolExecutionResponse:
-        try:
-            result = await registry.execute(payload.name, payload.payload)
-        except ToolExecutionError as exc:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-        return ToolExecutionResponse(name=payload.name, result=result)
-
-    return app
+app = FastAPI(title=settings.service_name, version="0.2.0")
+app.state.mcp_server = mcp_server
 
 
-app = create_app()
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+sse_app = mcp_server.sse_app()
+
+for route in sse_app.routes:
+    app.router.routes.append(route)
+
+for middleware in sse_app.user_middleware:
+    app.add_middleware(middleware.middleware_class, **middleware.options)
